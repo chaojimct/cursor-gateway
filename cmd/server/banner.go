@@ -47,10 +47,8 @@ func printBanner(w io.Writer, version string, cfg *config.Config, registry *agen
 			}
 		}
 
-		profile := cfg.Cursor.AgentProfile
-		if profile == "" {
-			profile = "model"
-		}
+		line1 := fmt.Sprintf("  Default: %-8s  Mode: remote API", defaultID)
+		fmt.Fprintf(w, "  ║%s%s║\n", line1, pad(line1, boxWidth))
 		concurrency := cfg.Cursor.MaxConcurrent
 		if concurrency <= 0 {
 			concurrency = 8
@@ -63,9 +61,6 @@ func printBanner(w io.Writer, version string, cfg *config.Config, registry *agen
 		if !cfg.Session.Enabled {
 			sessionStr = "off"
 		}
-
-		line1 := fmt.Sprintf("  Default: %-8s  Profile: %s", defaultID, profile)
-		fmt.Fprintf(w, "  ║%s%s║\n", line1, pad(line1, boxWidth))
 		line2 := fmt.Sprintf("  Concurrency: %-2d  |  Auth: %-4s  |  Session: %s", concurrency, authStr, sessionStr)
 		fmt.Fprintf(w, "  ║%s%s║\n", line2, pad(line2, boxWidth))
 	}

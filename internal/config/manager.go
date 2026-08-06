@@ -115,7 +115,6 @@ func Schema() map[string]interface{} {
 	return map[string]interface{}{
 		"hot_reload": []string{
 			"cursor.max_concurrent",
-			"cursor.agent_profile",
 			"cursor.stream_pending_mode",
 			"cursor.thinking_visibility",
 			"auth.enabled",

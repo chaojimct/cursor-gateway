@@ -45,27 +45,26 @@ func (h *MessagesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	model := resolved.DisplayID
 	prompt := translator.BuildAnthropicPrompt(req.System, req.Messages)
 	traceID := "msg_" + generateShortID()
-	conv := resolveConversationIDAnthropic(r, req.System, req.Messages, req.Metadata)
-
-	h.startTrace(traceID, "/v1/messages", model, len(req.Messages), len(prompt), &req, conv)
-
-	var sessionID string
-	var cursorMessages []cursor.Message
-	if h.Sessions != nil {
-		cursorMessages = anthropicToCursor(req.Messages)
-		sessionID = h.Sessions.GetOrCreate(cursorMessages)
+	conv := resolveConversationIDAnthropic(r, req.System, req.Messages, req.Metadata, model)
+	openAIMsgs := anthropicToOpenAIChat(req.System, req.Messages)
+	_, incPrompt, msgCount := BuildTurnPrompt(h.Runner, conv.ID, resolved.AgentID, openAIMsgs, nil)
+	turnPrompt := prompt
+	if incPrompt != "" {
+		turnPrompt = incPrompt
 	}
 
-	opts := h.runOpts(resolved, traceID, cursorMessages, sessionID, false, conv.ID, "", len(req.Messages))
+	h.startTrace(traceID, "/v1/messages", model, len(req.Messages), len(turnPrompt), &req, conv)
+
+	opts := h.runOpts(resolved, traceID, nil, "", false, conv.ID, incPrompt, msgCount)
 
 	if req.Stream {
-		h.handleStream(w, r, prompt, opts)
+		h.handleStream(w, r, prompt, opts, conv, openAIMsgs, resolved.AgentID)
 	} else {
-		h.handleSync(w, r, prompt, opts, model, traceID)
+		h.handleSync(w, r, prompt, opts, model, traceID, conv, openAIMsgs, resolved.AgentID)
 	}
 }
 
-func (h *MessagesHandler) handleStream(w http.ResponseWriter, r *http.Request, prompt string, opts cursor.RunOpts) {
+func (h *MessagesHandler) handleStream(w http.ResponseWriter, r *http.Request, prompt string, opts cursor.RunOpts, conv ConversationResolve, reqMessages []translator.OpenAIChatMessage, agentID string) {
 	result, err := h.Runner.Run(r.Context(), prompt, opts)
 	if err != nil {
 		writeAnthropicError(w, http.StatusInternalServerError, "api_error", err.Error())
@@ -102,14 +101,12 @@ func (h *MessagesHandler) handleStream(w http.ResponseWriter, r *http.Request, p
 		h.Store.CompleteTrace(opts.TraceID, usageData, time.Since(start).Milliseconds(), fullText)
 	}
 
-	if h.Sessions != nil && opts.CursorMessages != nil {
-		h.Sessions.UpdateAfterResponse(opts.CursorMessages, fullText)
-	}
+	h.commitConversation(conv, agentID, reqMessages, sink.acpSessionID, fullText)
 }
 
-func (h *MessagesHandler) handleSync(w http.ResponseWriter, r *http.Request, prompt string, opts cursor.RunOpts, model, traceID string) {
+func (h *MessagesHandler) handleSync(w http.ResponseWriter, r *http.Request, prompt string, opts cursor.RunOpts, model, traceID string, conv ConversationResolve, reqMessages []translator.OpenAIChatMessage, agentID string) {
 	start := time.Now()
-	text, usage, err := h.Runner.RunSync(r.Context(), prompt, opts)
+	text, _, err, sessionID := h.runTurnWithSession(r.Context(), prompt, opts, false, nil)
 	if err != nil {
 		if h.Store != nil {
 			h.Store.ErrorTrace(traceID, err.Error())
@@ -124,27 +121,22 @@ func (h *MessagesHandler) handleSync(w http.ResponseWriter, r *http.Request, pro
 	}
 
 	if h.Store != nil {
-		var usageData *webui.UsageData
-		if usage != nil {
-			usageData = &webui.UsageData{InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens}
-		}
-		h.Store.CompleteTrace(traceID, usageData, time.Since(start).Milliseconds(), text)
+		h.Store.CompleteTrace(traceID, nil, time.Since(start).Milliseconds(), text)
 	}
 
-	if h.Sessions != nil && opts.CursorMessages != nil {
-		h.Sessions.UpdateAfterResponse(opts.CursorMessages, text)
-	}
+	h.commitConversation(conv, agentID, reqMessages, sessionID, text)
 
-	resp := translator.BuildAnthropicSyncResponse(text, model, usage)
+	resp := translator.BuildAnthropicSyncResponse(text, model, nil)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
 type anthropicSink struct {
-	writer *translator.AnthropicSSEWriter
+	writer       *translator.AnthropicSSEWriter
+	acpSessionID string
 }
 
-func (s *anthropicSink) OnInit(string)                          {}
+func (s *anthropicSink) OnInit(sessionID string) { s.acpSessionID = sessionID }
 func (s *anthropicSink) OnContentDelta(text string) error       { return s.writer.WriteDelta(text) }
 func (s *anthropicSink) OnReasoningDelta(text string) error     { return s.writer.WriteDelta(text) }
 func (s *anthropicSink) OnToolCall(string, string, []byte) error { return nil }

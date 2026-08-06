@@ -6,7 +6,7 @@
 
 v2 执行路径 **仅 ACP**；stream-json / daemon 已移除。内置多 Agent（cursor、claude），支持 `agents.profiles` 扩展。
 
-默认 **Model Profile**（`agent_profile: model`）对外提供通用文本补全；OpenCode 等带 tools 的请求走 `client_tools_mode` + ACP `session/request_permission` → OpenAI `tool_calls` 翻译。
+默认对外提供**远程 LLM API**：网关只做推理转发，**永不**在 gateway 主机执行原生工具或修改项目文件；带 `tools` 的请求由调用方（Hermes 等）本地执行。OpenCode 等走 `client_tools_mode` + ACP `session/request_permission` → OpenAI `tool_calls` 翻译。
 
 模型 ID 格式：`agent/model`（如 `cursor/composer-2.5-fast`）。
 
@@ -29,7 +29,7 @@ make test
 - **多 Agent ACP**：`internal/agent` 发现 + `internal/runner.AgentRouter` 每 profile 一个长驻 ACP 子进程
 - **Tool Loop 翻译**：`internal/toolloop` 将 `session/update` + permission + `cursor/*` 译为 IR → SSE
 - **Session**：`conversation_id` → `internal/session.Pool`（内存 LRU）；可选 `SessionManager` 持久化到 `sessions.json`
-- **Model Profile**：`agent_profile: model|agent`；plan/ask 模式；`on_tool_call: abort` 熔断
+- **远程 API 模式**：ACP 沙箱 + ask 只读；client tools 由调用方执行；`on_tool_call: abort` 熔断原生工具
 - **Web UI**：tap 查看器（`/`）、legacy（`/legacy`）；追踪 / 对比 / 在线配置 / 优雅重启
 - **可观测**：`GET /metrics`（Prometheus）、`GET /status`（各 agent ACP 统计）
 - **安全**：API/WS 统一 Auth、Origin 校验、请求体上限
@@ -38,7 +38,6 @@ make test
 
 - `config.yaml` + `config.local.yaml` 覆盖 + `CG_*` 环境变量
 - `agents.auto_discover`（默认 true）、`agents.default: cursor`
-- `CG_CURSOR_AGENT_PROFILE` 覆盖 `cursor.agent_profile`（非 `agents.default`）
 - `CG_ACP_RAW_DEBUG=1` — ACP JSON-RPC 调试
 - `CURSOR_API_KEY` / `ANTHROPIC_API_KEY` — 跳过对应 agent 的 ACP authenticate
 

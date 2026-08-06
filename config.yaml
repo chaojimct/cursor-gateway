@@ -4,19 +4,20 @@ auth:
     api_key: ""
     enabled: false
 cursor:
-    agent_mode: plan
-    agent_profile: model
     approve_mcps: false
     binary_path: cursor-agent
     client_tools_agent_mode: plan
     client_tools_mode: auto
-    default_model: auto
+    default_model: cursor/composer-2.5-fast
     force: false
     max_concurrent: 8
     model_retry_on_tool: true
-    model_system_preamble: true
+    model_system_preamble: false
     model_workspace: ""
     on_tool_call: abort
+    acp_pool_size: 2
+    session_warmup: 1
+    warmup_on_start: true
     proxy: ""
     request_timeout: 5m0s
     stream_pending_mode: optimistic
@@ -29,9 +30,9 @@ logging:
 server:
     allowed_origins:
         - '*'
-    host: 127.0.0.1
+    host: 0.0.0.0
     max_request_body: 8.388608e+06
-    port: 8080
+    port: 8081
     read_timeout: 30s
     shutdown_timeout: 10s
     write_timeout: 5m0s

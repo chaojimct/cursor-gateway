@@ -28,12 +28,8 @@ func NewModelsHandler(runner *cursor.Runner, logger *slog.Logger) *ModelsHandler
 }
 
 // ServeHTTP returns the list of available models.
+// Never returns 503 — uses static fallback when dynamic listing is unavailable.
 func (h *ModelsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.runner != nil && !h.runner.IsReady() {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "agent discovery in progress")
-		return
-	}
-
 	var data []modelEntry
 	if h.runner != nil {
 		models, err := h.runner.ListModels(r.Context())

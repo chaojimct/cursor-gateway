@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -10,9 +11,11 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/chaojimct/cli-agent-gateway/internal/agent"
 	"github.com/chaojimct/cli-agent-gateway/internal/config"
 	"github.com/chaojimct/cli-agent-gateway/internal/cursor"
-	"github.com/chaojimct/cli-agent-gateway/internal/agent"
+	"github.com/chaojimct/cli-agent-gateway/internal/ir"
+	"github.com/chaojimct/cli-agent-gateway/internal/translator"
 	"github.com/chaojimct/cli-agent-gateway/internal/webui"
 )
 
@@ -130,10 +133,6 @@ func (e *HandlerEnv) ensureRunnerReadyAnthropic(w http.ResponseWriter) bool {
 }
 
 func (e *HandlerEnv) runOpts(resolved agent.ResolvedModel, traceID string, msgs []cursor.Message, sessionID string, clientTools bool, conversationID, incremental string, msgCount int) cursor.RunOpts {
-	ws := cursor.EffectiveWorkspace(e.cursorCfg(), "")
-	if clientTools && e.cursorCfg().Workspace != "" {
-		ws = e.cursorCfg().Workspace
-	}
 	return cursor.RunOpts{
 		AgentID:           resolved.AgentID,
 		Model:             resolved.Model,
@@ -144,7 +143,7 @@ func (e *HandlerEnv) runOpts(resolved agent.ResolvedModel, traceID string, msgs 
 		MessageCount:      msgCount,
 		TraceID:           traceID,
 		CursorMessages:    msgs,
-		Workspace:         ws,
+		Workspace:         "",
 		ClientTools:       clientTools,
 	}
 }
@@ -171,7 +170,7 @@ func (e *HandlerEnv) startTrace(traceID, endpoint, model string, messageCount, p
 	if e.Store == nil {
 		return
 	}
-	profile := e.cursorCfg().AgentProfile
+	profile := "remote"
 	e.Store.StartTrace(traceID, endpoint, model, profile, &webui.TraceRequest{
 		Endpoint:           endpoint,
 		Model:              model,
@@ -230,4 +229,51 @@ func drainBody(r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		r.Body.Close()
 	}
+}
+
+func (e *HandlerEnv) runTurnWithSession(ctx context.Context, prompt string, opts cursor.RunOpts, clientTools bool, tools []translator.OpenAITool) (string, *cursor.Usage, error, string) {
+	if e.Runner == nil {
+		return "", nil, nil, ""
+	}
+	result, err := e.Runner.Run(ctx, prompt, opts)
+	if err != nil {
+		return "", nil, err, ""
+	}
+	var sessionID, text, reasoning string
+	for ev := range result.Events {
+		switch ev.Type {
+		case ir.EventSessionInit:
+			sessionID = ev.SessionID
+		case ir.EventContentDelta, ir.EventPlan:
+			text += ev.Text
+		case ir.EventReasoningDelta:
+			reasoning += ev.Text
+		case ir.EventError:
+			if ev.Err != nil {
+				err = ev.Err
+			}
+		}
+	}
+	if strings.TrimSpace(text) == "" && strings.TrimSpace(reasoning) != "" {
+		text = reasoning
+	}
+	if waitErr := waitForErr(result); waitErr != nil && err == nil {
+		err = waitErr
+	}
+	_ = tools
+	if !clientTools {
+		return text, nil, err, sessionID
+	}
+	if calls := translator.ParseClientToolCalls(text); len(calls) > 0 {
+		return text, nil, err, sessionID
+	}
+	if strings.TrimSpace(text) != "" && strings.HasPrefix(strings.TrimSpace(text), "{") {
+		if calls := translator.ParseClientToolCalls(text); len(calls) > 0 {
+			return text, nil, err, sessionID
+		}
+	}
+	if err == nil && strings.TrimSpace(text) != "" && !translator.LooksLikeIncompleteClientTool(text) {
+		return text, nil, err, sessionID
+	}
+	return text, nil, err, sessionID
 }

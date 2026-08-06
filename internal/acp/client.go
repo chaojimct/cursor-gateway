@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // RawDebug from CG_ACP_RAW_DEBUG=1
@@ -359,6 +360,19 @@ func (c *Client) Request(ctx context.Context, method string, params interface{})
 	case w := <-ch:
 		return w.result, w.err
 	}
+}
+
+// DefaultInboundDrain is how long to wait after a session/prompt response so the
+// read loop can deliver trailing session/update notifications (agent_message_chunk).
+const DefaultInboundDrain = 75 * time.Millisecond
+
+// DrainInbound yields briefly so the stdout read loop can process lines that
+// arrive after the JSON-RPC response for session/prompt.
+func (c *Client) DrainInbound(d time.Duration) {
+	if d <= 0 {
+		d = DefaultInboundDrain
+	}
+	time.Sleep(d)
 }
 
 func (c *Client) writeJSON(v interface{}) error {

@@ -147,7 +147,6 @@ func main() {
 
 	r := chi.NewRouter()
 	r.Group(func(r chi.Router) {
-		r.Use(middleware.CORS(cfg.Server.AllowedOrigins))
 		r.Use(middleware.Logging(logger))
 		r.Use(middleware.Recovery(logger))
 		r.Use(dynamicAuth(&authEnabled, &authKey))
@@ -176,7 +175,7 @@ func main() {
 		r.Get("/metrics", metricsHandler.ServeHTTP)
 	})
 
-	srv.Handler = r
+	srv.Handler = middleware.CORS(cfg.Server.AllowedOrigins)(r)
 
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

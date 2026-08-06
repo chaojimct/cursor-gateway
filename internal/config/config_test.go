@@ -2,11 +2,8 @@ package config
 
 import "testing"
 
-func TestDefaultModelProfile(t *testing.T) {
+func TestDefaultRemoteGateway(t *testing.T) {
 	cfg := Default()
-	if cfg.Cursor.AgentProfile != "model" {
-		t.Fatalf("agent_profile=%q", cfg.Cursor.AgentProfile)
-	}
 	if cfg.Cursor.Force {
 		t.Fatal("force should be false by default")
 	}
@@ -16,15 +13,7 @@ func TestDefaultModelProfile(t *testing.T) {
 	if !cfg.Session.Enabled {
 		t.Fatal("session should be enabled by default")
 	}
-}
-
-func TestIsModelProfile(t *testing.T) {
-	cfg := Default()
 	if !cfg.Cursor.IsModelProfile() {
-		t.Fatal("expected model profile")
-	}
-	cfg.Cursor.AgentProfile = "agent"
-	if cfg.Cursor.IsModelProfile() {
-		t.Fatal("expected agent profile")
+		t.Fatal("gateway always runs in remote API mode")
 	}
 }

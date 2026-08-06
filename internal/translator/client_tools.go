@@ -309,14 +309,50 @@ func shouldAppendPostToolHint(messages []OpenAIChatMessage) bool {
 	return MessagesEndWithToolResult(messages)
 }
 
+// FindEmbeddedToolCallsStart locates an embedded tool_calls JSON / ```json fence.
+func FindEmbeddedToolCallsStart(text string) int {
+	if keyIdx := strings.Index(text, `"tool_calls"`); keyIdx >= 0 {
+		if brace := strings.LastIndex(text[:keyIdx], "{"); brace >= 0 {
+			return brace
+		}
+	}
+	if fence := strings.Index(text, "```json"); fence >= 0 {
+		return fence
+	}
+	if fence := strings.Index(text, "```\n{"); fence >= 0 {
+		return fence
+	}
+	return -1
+}
+
+// SplitPlainPrefixAndToolJSON splits assistant text into a safe plain prefix and optional tool JSON suffix.
+func SplitPlainPrefixAndToolJSON(text string) (plain string, jsonPart string, hasJSON bool) {
+	if strings.TrimSpace(text) == "" {
+		return "", "", false
+	}
+	if idx := FindEmbeddedToolCallsStart(text); idx >= 0 {
+		return strings.TrimRight(text[:idx], " \t\r\n"), text[idx:], true
+	}
+	trimmed := strings.TrimLeft(text, " \t\r\n")
+	if LooksLikePendingToolCallsJSON(trimmed) {
+		start := len(text) - len(trimmed)
+		return text[:start], trimmed, true
+	}
+	return text, "", false
+}
+
 // LooksLikePendingToolCallsJSON reports whether assistant text may be an in-progress tool_calls JSON blob.
 // Used to avoid streaming partial JSON to the client before ParseClientToolCalls can consume it.
+// Also detects plain-text + embedded tool_calls mixtures.
 func LooksLikePendingToolCallsJSON(text string) bool {
 	t := strings.TrimSpace(text)
 	if t == "" {
 		return false
 	}
 	if len(ParseClientToolCalls(t)) > 0 {
+		return true
+	}
+	if FindEmbeddedToolCallsStart(t) >= 0 {
 		return true
 	}
 	if !strings.HasPrefix(t, "{") {

@@ -78,21 +78,22 @@ type CursorConfig struct {
 	DefaultModel         string        `yaml:"default_model"`
 	RequestTimeout       time.Duration `yaml:"request_timeout"`
 	MaxConcurrent        int           `yaml:"max_concurrent"`
-	Workspace            string        `yaml:"workspace"`
+	Workspace            string        `yaml:"workspace"` // deprecated: ignored; gateway never uses client project paths
 	ApproveMCPs          bool          `yaml:"approve_mcps"`
 	Force                bool          `yaml:"force"`
 	Proxy                string        `yaml:"proxy"`
 	UseDaemon            bool          `yaml:"use_daemon"`
 	ThinkingVisibility   string        `yaml:"thinking_visibility"`
-	AgentProfile         string        `yaml:"agent_profile"` // model | agent
-	AgentMode            string        `yaml:"agent_mode"`    // plan | ask
-	ModelWorkspace       string        `yaml:"model_workspace"`
+	ModelWorkspace       string        `yaml:"model_workspace"` // optional override for gateway sandbox dir only
 	OnToolCall           string        `yaml:"on_tool_call"` // abort | warn
 	ModelSystemPreamble  bool          `yaml:"model_system_preamble"`
 	ModelRetryOnTool     bool          `yaml:"model_retry_on_tool"`
 	StreamPendingMode    string        `yaml:"stream_pending_mode"` // optimistic | buffer
 	ClientToolsMode      string        `yaml:"client_tools_mode"`        // auto | off
 	ClientToolsAgentMode string        `yaml:"client_tools_agent_mode"`  // plan | ask — OpenCode 请求用 plan，避免 ask 拒绝执行
+	ACPPoolSize          int           `yaml:"acp_pool_size"`            // 每 agent 长驻 ACP 子进程数（并行 turn）
+	SessionWarmup        int           `yaml:"session_warmup"`           // 每进程预热的 idle session 数
+	WarmupOnStart        *bool         `yaml:"warmup_on_start"`          // 启动时发现完成后预热连接
 }
 
 type SessionConfig struct {
@@ -141,14 +142,14 @@ func Default() *Config {
 			Force:               false,
 			UseDaemon:           false,
 			ThinkingVisibility:  "reasoning_content",
-			AgentProfile:        "model",
-			AgentMode:           "ask",
 			OnToolCall:          "abort",
-			ModelSystemPreamble: true,
+			ModelSystemPreamble: false,
 			ModelRetryOnTool:    true,
 			StreamPendingMode:   "optimistic",
 			ClientToolsMode:      "auto",
 			ClientToolsAgentMode: "ask",
+			ACPPoolSize:          2,
+			SessionWarmup:        1,
 		},
 		Session: SessionConfig{
 			Enabled:     true,
@@ -203,9 +204,9 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// IsModelProfile returns true when running as a generic model API.
+// IsModelProfile is deprecated; gateway always runs in remote API mode (no local tools/files).
 func (c *CursorConfig) IsModelProfile() bool {
-	return c.AgentProfile != "agent"
+	return true
 }
 
 // UseClientToolsPreamble returns whether to inject client-tool instructions.
@@ -226,16 +227,6 @@ func (c *CursorConfig) ClientToolsEnabled(hasToolsInRequest bool) bool {
 }
 
 func applyProfileDefaults(cfg *Config) {
-	if cfg.Cursor.AgentProfile == "" {
-		cfg.Cursor.AgentProfile = "model"
-	}
-	if cfg.Cursor.AgentMode == "" {
-		if cfg.Cursor.IsModelProfile() {
-			cfg.Cursor.AgentMode = "ask"
-		} else {
-			cfg.Cursor.AgentMode = "ask"
-		}
-	}
 	if cfg.Cursor.OnToolCall == "" {
 		cfg.Cursor.OnToolCall = "abort"
 	}
@@ -285,12 +276,31 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("CG_CURSOR_THINKING_VISIBILITY"); v != "" {
 		cfg.Cursor.ThinkingVisibility = v
 	}
-	if v := os.Getenv("CG_CURSOR_AGENT_PROFILE"); v != "" {
-		cfg.Cursor.AgentProfile = v
-	}
 	if v := os.Getenv("CG_CURSOR_STREAM_PENDING_MODE"); v != "" {
 		cfg.Cursor.StreamPendingMode = v
 	}
+	if v := os.Getenv("CG_CURSOR_ACP_POOL_SIZE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Cursor.ACPPoolSize = n
+		}
+	}
+	if v := os.Getenv("CG_CURSOR_SESSION_WARMUP"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Cursor.SessionWarmup = n
+		}
+	}
+	if v := os.Getenv("CG_CURSOR_WARMUP_ON_START"); v != "" {
+		b := v == "true" || v == "1"
+		cfg.Cursor.WarmupOnStart = &b
+	}
+}
+
+// WarmupOnStartEnabled reports whether to pre-bootstrap ACP at startup (default true).
+func (c *CursorConfig) WarmupOnStartEnabled() bool {
+	if c == nil || c.WarmupOnStart == nil {
+		return true
+	}
+	return *c.WarmupOnStart
 }
 
 func (c *Config) Addr() string {

@@ -44,14 +44,17 @@ type statusACP struct {
 }
 
 type statusACPAgent struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Binary       string `json:"binary"`
-	Transport    string `json:"transport"`
-	ModelsSource string `json:"models_source"`
-	Restarts     uint32 `json:"restarts"`
-	ProbeOK      bool   `json:"probe_ok"`
-	ActiveTurns  int    `json:"active_turns"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Binary          string `json:"binary"`
+	Transport       string `json:"transport"`
+	ModelsSource    string `json:"models_source"`
+	Restarts        uint32 `json:"restarts"`
+	ProbeOK         bool   `json:"probe_ok"`
+	ActiveTurns     int    `json:"active_turns"`
+	PoolSize        int    `json:"pool_size"`
+	PoolBusy        int    `json:"pool_busy"`
+	SessionsWarm    int    `json:"sessions_warm"`
 }
 
 type statusGo struct {
@@ -118,6 +121,9 @@ func acpAgents(r *cursor.Runner) []statusACPAgent {
 			ModelsSource: p.ModelsSource,
 			Restarts:     agentRestarts(r, p.ID),
 			ProbeOK:      true,
+			PoolSize:     r.AgentPoolSize(p.ID),
+			PoolBusy:     r.AgentPoolBusy(p.ID),
+			SessionsWarm: r.AgentWarmupReady(p.ID),
 		})
 	}
 	return out

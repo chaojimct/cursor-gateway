@@ -109,19 +109,19 @@ func (p *ACPProcess) clientLocked() *acp.Client {
 type ACPGateway struct {
 	cfg       *config.CursorConfig
 	pool      *session.Pool
-	proc      *ACPProcess
+	procPool  *ACPProcessPool
 	logger    *slog.Logger
 	traceHook TraceHook
 	active    atomic.Int32
 	maxConc   int
 }
 
-func NewACPGateway(cfg *config.CursorConfig, pool *session.Pool, proc *ACPProcess, logger *slog.Logger) *ACPGateway {
+func NewACPGateway(cfg *config.CursorConfig, pool *session.Pool, procPool *ACPProcessPool, logger *slog.Logger) *ACPGateway {
 	max := cfg.MaxConcurrent
 	if max <= 0 {
 		max = 8
 	}
-	return &ACPGateway{cfg: cfg, pool: pool, proc: proc, logger: logger, maxConc: max}
+	return &ACPGateway{cfg: cfg, pool: pool, procPool: procPool, logger: logger, maxConc: max}
 }
 
 func (g *ACPGateway) Stats() Stats {
@@ -138,15 +138,15 @@ func (g *ACPGateway) Close() error {
 
 // CloseProcessOnly shuts down the ACP child without clearing the shared session pool.
 func (g *ACPGateway) CloseProcessOnly() error {
-	if g.proc != nil {
-		g.proc.invalidate()
+	if g.procPool != nil {
+		g.procPool.Invalidate()
 	}
 	return nil
 }
 
 func (g *ACPGateway) Run(ctx context.Context, prompt string, opts RunOpts) (*RunResult, error) {
-	if err := g.proc.ensureClient(ctx); err != nil {
-		return nil, err
+	if g.procPool == nil {
+		return nil, fmt.Errorf("acp process pool not initialized")
 	}
 	g.active.Add(1)
 
@@ -154,19 +154,24 @@ func (g *ACPGateway) Run(ctx context.Context, prompt string, opts RunOpts) (*Run
 	errCh := make(chan error, 1)
 	stopFlag := &atomic.Bool{}
 	sessionID := opts.SessionID
+	var cancelProc *ACPProcess
 
 	go func() {
 		defer g.active.Add(-1)
 		defer close(events)
 
-		profile := toolloop.ProfileFromConfig(g.cfg.AgentProfile, opts.ClientTools)
+		profile := toolloop.ProfileFromConfig(opts.ClientTools)
 		mode := g.resolveMode(opts)
 		turnPrompt := prompt
+		fullPrompt := prompt
 		if opts.IncrementalPrompt != "" {
 			turnPrompt = opts.IncrementalPrompt
 		}
 
-		sid, err := g.runTurn(ctx, turnPrompt, opts, profile, mode, events, stopFlag)
+		sid, proc, err := g.runTurn(ctx, turnPrompt, fullPrompt, opts, profile, mode, events, stopFlag)
+		if proc != nil {
+			cancelProc = proc
+		}
 		if sid != "" {
 			sessionID = sid
 		}
@@ -180,9 +185,11 @@ func (g *ACPGateway) Run(ctx context.Context, prompt string, opts RunOpts) (*Run
 
 	cancel := func(reason CancelReason) {
 		stopFlag.Store(true)
-		client := g.proc.clientLocked()
-		if client != nil && sessionID != "" {
-			_ = client.Notify("session/cancel", acp.CancelParams{SessionID: sessionID})
+		if cancelProc != nil && sessionID != "" {
+			client := cancelProc.clientLocked()
+			if client != nil {
+				_ = client.Notify("session/cancel", acp.CancelParams{SessionID: sessionID})
+			}
 		}
 	}
 
@@ -200,16 +207,8 @@ func (g *ACPGateway) resolveMode(opts RunOpts) acp.SessionMode {
 		}
 		return acp.SessionMode(m)
 	}
-	if g.cfg.IsModelProfile() {
-		if g.cfg.AgentMode != "" {
-			return acp.SessionMode(g.cfg.AgentMode)
-		}
-		return acp.ModeAsk
-	}
-	if g.cfg.AgentMode != "" {
-		return acp.SessionMode(g.cfg.AgentMode)
-	}
-	return acp.ModeAgent
+	// Gateway never runs native write tools — always read-only ask for plain chat.
+	return acp.ModeAsk
 }
 
 func (g *ACPProcess) withClient(ctx context.Context) (*acp.Client, error) {
@@ -223,33 +222,70 @@ func pEnsure(ctx context.Context, p *ACPProcess) error {
 	return p.ensureClient(ctx)
 }
 
-func (g *ACPGateway) runTurn(ctx context.Context, prompt string, opts RunOpts, profile toolloop.Profile, mode acp.SessionMode, out chan<- ir.Event, stopFlag *atomic.Bool) (string, error) {
-	g.proc.turnMu.Lock()
-	defer g.proc.turnMu.Unlock()
+func (g *ACPGateway) runTurn(ctx context.Context, turnPrompt, fullPrompt string, opts RunOpts, profile toolloop.Profile, mode acp.SessionMode, out chan<- ir.Event, stopFlag *atomic.Bool) (string, *ACPProcess, error) {
+	wantSlot := -1
+	if opts.ConversationID != "" && g.pool != nil {
+		if e, ok := g.pool.Get(opts.ConversationID, opts.AgentID); ok && e.ACPSlot >= 0 {
+			wantSlot = e.ACPSlot
+		}
+	}
 
-	client, err := g.proc.withClient(ctx)
+	lease, release, err := g.procPool.AcquireSlot(ctx, wantSlot)
 	if err != nil {
-		return "", err
+		return "", nil, err
+	}
+	defer release()
+
+	proc := lease.proc
+	proc.turnMu.Lock()
+	defer proc.turnMu.Unlock()
+
+	client, err := proc.withClient(ctx)
+	if err != nil {
+		return "", proc, err
 	}
 
 	sessionID := opts.SessionID
-	ws := workspace.Effective(g.cfg, opts.Workspace)
-	if opts.ClientTools && g.cfg.Workspace != "" {
-		ws = g.cfg.Workspace
-	}
+	ws := workspace.ForSession(g.cfg, opts.Workspace, opts.ClientTools)
 	_ = os.MkdirAll(ws, 0700)
 
-	reused := false
-	var poolEntry *session.Entry
+	model := opts.Model
+	if model == "" {
+		model = g.cfg.DefaultModel
+	}
+	_, bareModel := agent.ParseModel(model, g.registryDefault())
+	agentModel := bareModel
+	if p := proc.Profile; p != nil {
+		agentModel = p.ResolveAgentModel(bareModel)
+	} else {
+		agentModel = acp.ResolveModel(bareModel)
+	}
+	modeStr := string(mode)
+	sessionProfile := agent.ACPSessionProfile(proc.Profile)
+	replenishWarmup := func() {
+		if lease.warmup != nil {
+			go lease.warmup.Replenish(context.Background(), proc, ws, sessionProfile, agentModel, mode)
+		}
+	}
+
 	var sess *acpsession.Session
+	preConfigured := false
+	// Conversation pool tracks fingerprints and slot affinity only. Each HTTP turn
+	// uses a fresh ACP session so follow-up prompts are not dropped by the agent.
 	if sessionID == "" && opts.ConversationID != "" && g.pool != nil {
 		if e, ok := g.pool.Get(opts.ConversationID, opts.AgentID); ok {
 			if e.Workspace != "" && e.Workspace != ws {
 				g.pool.Delete(opts.ConversationID)
-			} else {
-				poolEntry = e
-				sessionID = e.SessionID
-				reused = true
+			}
+		}
+	}
+	if sessionID == "" {
+		if lease.warmup != nil {
+			if warm, ok := lease.warmup.TakeMatching(ws, agentModel, modeStr); ok {
+				sessionID = warm.sessionID
+				preConfigured = true
+				sess = warm.acpSession()
+				replenishWarmup()
 			}
 		}
 	}
@@ -258,40 +294,26 @@ func (g *ACPGateway) runTurn(ctx context.Context, prompt string, opts RunOpts, p
 		var err error
 		sess, err = acpsession.NewSession(ctx, client, ws)
 		if err != nil {
-			g.proc.invalidate()
-			if err2 := g.proc.ensureClient(ctx); err2 != nil {
-				return "", Classify("", fmt.Errorf("session/new: %w", err))
+			sess, err = acpsession.NewSession(ctx, client, ws)
+		}
+		if err != nil {
+			proc.invalidate()
+			if err2 := proc.ensureClient(ctx); err2 != nil {
+				return "", proc, Classify("", fmt.Errorf("session/new: %w", err))
 			}
-			client, _ = g.proc.withClient(ctx)
+			client, _ = proc.withClient(ctx)
 			sess, err = acpsession.NewSession(ctx, client, ws)
 			if err != nil {
-				return "", Classify("", fmt.Errorf("session/new: %w", err))
+				return "", proc, Classify("", fmt.Errorf("session/new: %w", err))
 			}
 		}
 		sessionID = sess.SessionID
+		replenishWarmup()
 	}
 
 	out <- ir.Event{Type: ir.EventSessionInit, SessionID: sessionID}
 
-	model := opts.Model
-	if model == "" {
-		model = g.cfg.DefaultModel
-	}
-	_, bareModel := agent.ParseModel(model, g.registryDefault())
-	agentModel := bareModel
-	if p := g.proc.Profile; p != nil {
-		agentModel = p.ResolveAgentModel(bareModel)
-	} else {
-		agentModel = acp.ResolveModel(bareModel)
-	}
-	modeStr := string(mode)
-	needConfig := !reused
-	if reused && poolEntry != nil {
-		if poolEntry.Model != agentModel || poolEntry.Mode != modeStr {
-			needConfig = true
-		}
-	}
-	if needConfig {
+	if !preConfigured {
 		if sess == nil {
 			sess = &acpsession.Session{SessionID: sessionID}
 		}
@@ -299,18 +321,22 @@ func (g *ACPGateway) runTurn(ctx context.Context, prompt string, opts RunOpts, p
 			CWD:     ws,
 			Model:   agentModel,
 			Mode:    mode,
-			Profile: agent.ACPSessionProfile(g.proc.Profile),
+			Profile: sessionProfile,
 			Logger:  g.logger,
 		})
 	}
 
-	allowExt := g.proc.Profile != nil && g.proc.Profile.CursorExtensions
+	allowExt := proc.Profile != nil && proc.Profile.CursorExtensions
 
 	var pendingToolCalls []ir.ToolCallState
+	var sawContent atomic.Bool
 	handler := func(ctx context.Context, method string, id *int, params json.RawMessage) (interface{}, bool) {
 		switch method {
 		case "session/update":
 			for _, ev := range toolloop.TranslateSessionUpdate(params, profile) {
+				if ev.Type == ir.EventContentDelta && ev.Text != "" {
+					sawContent.Store(true)
+				}
 				if ev.Type == ir.EventToolCall && ev.ToolCall != nil && profile == toolloop.ProfileClientTools {
 					pendingToolCalls = append(pendingToolCalls, *ev.ToolCall)
 				}
@@ -350,18 +376,69 @@ func (g *ACPGateway) runTurn(ctx context.Context, prompt string, opts RunOpts, p
 		defer client.SetRecorder(nil)
 	}
 
-	raw, err := client.Request(ctx, "session/prompt", acp.PromptParams{
-		SessionID: sessionID,
-		Prompt:    []acp.ContentBlock{acp.TextBlock(prompt)},
-	})
+	sendPrompt := func(text string) (acp.PromptResult, error) {
+		if strings.TrimSpace(text) == "" {
+			return acp.PromptResult{}, fmt.Errorf("empty session prompt")
+		}
+		raw, err := client.Request(ctx, "session/prompt", acp.PromptParams{
+			SessionID: sessionID,
+			Prompt:    []acp.ContentBlock{acp.TextBlock(text)},
+		})
+		if err != nil {
+			return acp.PromptResult{}, err
+		}
+		client.DrainInbound(acp.DefaultInboundDrain)
+		var pr acp.PromptResult
+		_ = json.Unmarshal(raw, &pr)
+		return pr, nil
+	}
+
+	pr, err := sendPrompt(turnPrompt)
 	if err != nil {
 		if opts.ConversationID != "" && g.pool != nil && isSessionInvalidErr(err) {
 			g.pool.Delete(opts.ConversationID)
 		}
-		return sessionID, Classify("", err)
+		return sessionID, proc, Classify("", err)
 	}
-	var pr acp.PromptResult
-	_ = json.Unmarshal(raw, &pr)
+
+	if !sawContent.Load() && strings.TrimSpace(fullPrompt) != "" {
+		if fullPrompt == turnPrompt {
+			_ = workspace.EnsureModelSandbox(g.cfg)
+			if newSess, nerr := acpsession.NewSession(ctx, client, ws); nerr == nil {
+				sessionID = newSess.SessionID
+				sess = newSess
+				acpsession.ApplyConfig(ctx, client, sess, acpsession.ConfigureOpts{
+					CWD:     ws,
+					Model:   agentModel,
+					Mode:    mode,
+					Profile: sessionProfile,
+					Logger:  g.logger,
+				})
+				if g.logger != nil {
+					g.logger.Debug("acp turn: empty response, rotated session",
+						"conversation_id", opts.ConversationID,
+						"session_id", sessionID,
+					)
+				}
+				sawContent.Store(false)
+				pr, err = sendPrompt(fullPrompt)
+			}
+		} else if g.logger != nil {
+			g.logger.Debug("acp turn: empty incremental response, retrying full prompt",
+				"conversation_id", opts.ConversationID,
+				"session_id", sessionID,
+			)
+			sawContent.Store(false)
+			pr, err = sendPrompt(fullPrompt)
+		}
+		if err != nil {
+			if opts.ConversationID != "" && g.pool != nil && isSessionInvalidErr(err) {
+				g.pool.Delete(opts.ConversationID)
+			}
+			return sessionID, proc, Classify("", err)
+		}
+	}
+
 	out <- ir.Event{
 		Type:       ir.EventDone,
 		StopReason: string(pr.StopReason),
@@ -369,19 +446,15 @@ func (g *ACPGateway) runTurn(ctx context.Context, prompt string, opts RunOpts, p
 	}
 
 	if opts.ConversationID != "" && g.pool != nil {
-		msgCount := opts.MessageCount
-		if msgCount <= 0 {
-			msgCount = 1
-		}
-		g.pool.Put(opts.ConversationID, opts.AgentID, sessionID, agentModel, modeStr, ws, hashPrompt(prompt), msgCount)
+		g.pool.BindSession(opts.ConversationID, opts.AgentID, sessionID, agentModel, modeStr, ws, lease.slotIndex)
 	}
 
-	return sessionID, nil
+	return sessionID, proc, nil
 }
 
 func (g *ACPGateway) registryDefault() string {
-	if g.proc != nil && g.proc.Profile != nil {
-		return g.proc.Profile.ID
+	if g.procPool != nil && g.procPool.profile != nil {
+		return g.procPool.profile.ID
 	}
 	return "cursor"
 }
@@ -402,6 +475,7 @@ func (g *ACPGateway) RunSync(ctx context.Context, prompt string, opts RunOpts) (
 
 	var buf string
 	var toolCalls []ir.ToolCallState
+	var stopReason string
 	for ev := range result.Events {
 		switch ev.Type {
 		case ir.EventContentDelta, ir.EventPlan:
@@ -414,10 +488,7 @@ func (g *ACPGateway) RunSync(ctx context.Context, prompt string, opts RunOpts) (
 				toolCalls = append(toolCalls, *ev.ToolCall)
 			}
 		case ir.EventDone:
-			if len(toolCalls) > 0 && opts.ClientTools {
-				return toolloop.FormatClientToolCallsJSON(toolCalls), nil
-			}
-			return buf, nil
+			stopReason = ev.StopReason
 		case ir.EventError:
 			if ev.Err != nil {
 				return buf, ev.Err
@@ -434,6 +505,7 @@ func (g *ACPGateway) RunSync(ctx context.Context, prompt string, opts RunOpts) (
 	if len(toolCalls) > 0 && opts.ClientTools {
 		return toolloop.FormatClientToolCallsJSON(toolCalls), nil
 	}
+	_ = stopReason
 	return buf, nil
 }
 
@@ -467,10 +539,34 @@ func (g *ACPGateway) UpdateConfig(cfg *config.CursorConfig) {
 }
 
 func (g *ACPGateway) Restarts() uint32 {
-	if g.proc != nil {
-		return g.proc.Restarts()
+	if g.procPool != nil {
+		return g.procPool.Restarts()
 	}
 	return 0
+}
+
+// PoolSize returns configured ACP process count for this gateway.
+func (g *ACPGateway) PoolSize() int {
+	if g.procPool == nil {
+		return 0
+	}
+	return g.procPool.Size()
+}
+
+// WarmupReady returns idle pre-created sessions across the pool.
+func (g *ACPGateway) WarmupReady() int {
+	if g.procPool == nil {
+		return 0
+	}
+	return g.procPool.WarmupReady()
+}
+
+// PoolBusy returns slots currently executing a turn.
+func (g *ACPGateway) PoolBusy() int {
+	if g.procPool == nil {
+		return 0
+	}
+	return g.procPool.BusyCount()
 }
 
 func (g *ACPGateway) ActiveSessions() int {

@@ -154,6 +154,21 @@ func (r *Runner) SessionEntry(conversationID, agentID string) (*session.Entry, b
 	return r.pool.Get(conversationID, agentID)
 }
 
+func (r *Runner) CommitFingerprints(conversationID, agentID, assistantText string, fps []session.MessageFP) {
+	if r.pool == nil || conversationID == "" {
+		return
+	}
+	r.pool.CommitFingerprints(conversationID, agentID, assistantText, fps)
+}
+
+// SeedConversation seeds the in-memory conversation pool (tests).
+func (r *Runner) SeedConversation(conversationID, agentID, sessionID string, syncedMessageCount int) {
+	if r.pool == nil {
+		return
+	}
+	r.pool.Put(conversationID, agentID, sessionID, "auto", "ask", "/ws", "test", syncedMessageCount, 0)
+}
+
 func (r *Runner) Registry() *agent.Registry {
 	if r.router == nil {
 		return nil
@@ -178,6 +193,36 @@ func (r *Runner) AgentRestarts(agentID string) uint32 {
 	}
 	if gw, ok := r.router.Gateway(agentID); ok && gw != nil {
 		return gw.Restarts()
+	}
+	return 0
+}
+
+func (r *Runner) AgentPoolSize(agentID string) int {
+	if r.router == nil {
+		return 0
+	}
+	if gw, ok := r.router.Gateway(agentID); ok && gw != nil {
+		return gw.PoolSize()
+	}
+	return 0
+}
+
+func (r *Runner) AgentPoolBusy(agentID string) int {
+	if r.router == nil {
+		return 0
+	}
+	if gw, ok := r.router.Gateway(agentID); ok && gw != nil {
+		return gw.PoolBusy()
+	}
+	return 0
+}
+
+func (r *Runner) AgentWarmupReady(agentID string) int {
+	if r.router == nil {
+		return 0
+	}
+	if gw, ok := r.router.Gateway(agentID); ok && gw != nil {
+		return gw.WarmupReady()
 	}
 	return 0
 }

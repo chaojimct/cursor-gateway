@@ -57,6 +57,7 @@ func (r *AgentRouter) StartAsync() {
 	go func() {
 		r.registry.Refresh(context.Background())
 		r.rebuildGateways()
+		r.warmupGateways()
 		r.ready.Store(true)
 		if r.logger != nil {
 			r.logger.Debug("agent router ready", "agents", len(r.registry.Profiles()))
@@ -73,14 +74,8 @@ func (r *AgentRouter) rebuildGateways() {
 	next := make(map[string]*ACPGateway, len(profiles))
 	for _, p := range profiles {
 		cp := *p
-		proc, err := NewACPProcessForProfile(&cp, r.cfg, r.logger)
-		if err != nil {
-			if r.logger != nil {
-				r.logger.Warn("acp process start failed; will retry on first request", "agent", cp.ID, "error", err)
-			}
-			proc = &ACPProcess{Profile: &cp, Cfg: r.cfg, Logger: r.logger}
-		}
-		gw := NewACPGateway(r.cfg, r.pool, proc, r.logger)
+		procPool := NewACPProcessPool(&cp, r.cfg, r.logger)
+		gw := NewACPGateway(r.cfg, r.pool, procPool, r.logger)
 		if r.traceHook != nil {
 			gw.SetTraceHook(r.traceHook)
 		}
@@ -96,6 +91,27 @@ func (r *AgentRouter) rebuildGateways() {
 		if gw != nil {
 			gw.CloseProcessOnly()
 		}
+	}
+}
+
+func (r *AgentRouter) warmupGateways() {
+	if r.cfg == nil || !r.cfg.WarmupOnStartEnabled() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	r.mu.RLock()
+	gateways := r.gateways
+	r.mu.RUnlock()
+	for agentID, gw := range gateways {
+		if gw == nil || gw.procPool == nil {
+			continue
+		}
+		if r.logger != nil {
+			r.logger.Debug("warming acp pool", "agent", agentID)
+		}
+		gw.procPool.Warmup(ctx)
 	}
 }
 
@@ -233,6 +249,9 @@ func (r *AgentRouter) applyConfig(fullCfg *config.Config) {
 
 	r.registry.UpdateConfig(fullCfg)
 	r.rebuildGateways()
+	if fullCfg.Cursor.WarmupOnStartEnabled() {
+		r.warmupGateways()
+	}
 	if r.pool != nil {
 		r.pool.InvalidateAll()
 	}

@@ -2,6 +2,7 @@ package session
 
 import (
 	"sync"
+	"strings"
 	"time"
 )
 
@@ -15,6 +16,9 @@ type Entry struct {
 	LastPromptHash string
 	LastSentAt     time.Time
 	MessageCount   int
+	ACPSlot           int // index in per-agent ACP process pool; -1 if unknown
+	Fingerprints      []MessageFP
+	LastAssistantText string // last gateway-visible assistant reply for follow-up stitching
 }
 
 // Pool tracks conversation_id → ACP session with LRU eviction.
@@ -62,24 +66,63 @@ func (p *Pool) Get(conversationID, agentID string) (*Entry, bool) {
 	return e, true
 }
 
-func (p *Pool) Put(conversationID, agentID, sessionID, model, mode, workspace, promptHash string, msgCount int) {
+func (p *Pool) Put(conversationID, agentID, sessionID, model, mode, workspace, promptHash string, msgCount int, acpSlot int) {
+	p.Upsert(conversationID, func(e *Entry) {
+		e.SessionID = sessionID
+		e.AgentID = agentID
+		e.Model = model
+		e.Mode = mode
+		e.Workspace = workspace
+		e.LastPromptHash = promptHash
+		e.LastSentAt = time.Now()
+		e.MessageCount = msgCount
+		e.ACPSlot = acpSlot
+	})
+}
+
+// BindSession attaches an ACP session to a conversation without updating fingerprints.
+func (p *Pool) BindSession(conversationID, agentID, sessionID, model, mode, workspace string, acpSlot int) {
 	if conversationID == "" || sessionID == "" {
+		return
+	}
+	p.Upsert(conversationID, func(e *Entry) {
+		e.SessionID = sessionID
+		e.AgentID = agentID
+		e.Model = model
+		e.Mode = mode
+		e.Workspace = workspace
+		e.LastSentAt = time.Now()
+		e.ACPSlot = acpSlot
+	})
+}
+
+// CommitFingerprints stores the synced message prefix after a completed turn.
+func (p *Pool) CommitFingerprints(conversationID, agentID, assistantText string, fps []MessageFP) {
+	if conversationID == "" || len(fps) == 0 {
+		return
+	}
+	p.Upsert(conversationID, func(e *Entry) {
+		e.AgentID = agentID
+		e.Fingerprints = fps
+		e.MessageCount = len(fps)
+		e.LastAssistantText = strings.TrimSpace(assistantText)
+		e.LastSentAt = time.Now()
+	})
+}
+
+func (p *Pool) Upsert(conversationID string, fn func(e *Entry)) {
+	if conversationID == "" || fn == nil {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.evictLocked()
-	e := &Entry{
-		SessionID:      sessionID,
-		AgentID:        agentID,
-		Model:          model,
-		Mode:           mode,
-		Workspace:      workspace,
-		LastPromptHash: promptHash,
-		LastSentAt:     time.Now(),
-		MessageCount:   msgCount,
+	e := p.entries[conversationID]
+	if e == nil {
+		e = &Entry{}
+		p.entries[conversationID] = e
 	}
-	p.entries[conversationID] = e
+	fn(e)
 	p.touchLocked(conversationID)
 	if len(p.entries) > p.max {
 		p.evictOldestLocked()

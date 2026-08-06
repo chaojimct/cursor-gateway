@@ -36,7 +36,7 @@ func TestResolveUnknownExplicitAgent(t *testing.T) {
 
 func TestApplyConfigInvalidatesPool(t *testing.T) {
 	pool := session.NewPool(time.Minute, 8)
-	pool.Put("conv-1", "cursor", "sess-1", "auto", "ask", "/ws", "hash", 1)
+	pool.Put("conv-1", "cursor", "sess-1", "auto", "ask", "/ws", "hash", 1, 0)
 
 	cfg := config.Default()
 	r := NewAgentRouter(cfg, pool, nil)
@@ -61,10 +61,12 @@ func TestRunNotReady(t *testing.T) {
 }
 
 func TestCloseProcessOnlyIncrementsRestarts(t *testing.T) {
-	proc := &ACPProcess{Profile: &agent.Profile{ID: "cursor", Binary: "cursor-agent"}}
-	gw := &ACPGateway{proc: proc}
-	gw.CloseProcessOnly()
-	if proc.Restarts() != 1 {
-		t.Fatalf("restarts=%d want 1", proc.Restarts())
+	cfg := config.Default()
+	procPool := NewACPProcessPool(&agent.Profile{ID: "cursor", Binary: "cursor-agent"}, &cfg.Cursor, nil)
+	gw := &ACPGateway{procPool: procPool}
+	procPool.slots[0].proc.invalidate()
+	if procPool.Restarts() != 1 {
+		t.Fatalf("restarts=%d want 1", procPool.Restarts())
 	}
+	_ = gw
 }

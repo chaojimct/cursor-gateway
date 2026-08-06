@@ -6,27 +6,20 @@ import "github.com/chaojimct/cli-agent-gateway/internal/acp"
 type Profile string
 
 const (
-	ProfileAgentic     Profile = "agentic"
 	ProfileClientTools Profile = "client-tools"
 	ProfileAsk         Profile = "ask"
-	ProfilePlan        Profile = "plan"
 )
 
 // PermissionDecision for session/request_permission.
 type PermissionDecision struct {
-	Response acp.PermissionResponse
+	Response     acp.PermissionResponse
 	EmitToClient bool // translate to OpenAI tool_calls for client-tools
 }
 
 // DecidePermission maps gateway profile to ACP permission outcome.
+// Gateway never allows native agent tool execution on the gateway host.
 func DecidePermission(profile Profile) PermissionDecision {
 	switch profile {
-	case ProfileAgentic:
-		return PermissionDecision{
-			Response: acp.PermissionResponse{
-				Outcome: acp.PermissionOutcome{Outcome: "selected", OptionID: "allow-once"},
-			},
-		}
 	case ProfileClientTools:
 		return PermissionDecision{
 			Response: acp.PermissionResponse{
@@ -43,16 +36,10 @@ func DecidePermission(profile Profile) PermissionDecision {
 	}
 }
 
-// ProfileFromConfig derives profile from agent settings.
-func ProfileFromConfig(agentProfile string, clientTools bool) Profile {
+// ProfileFromConfig derives permission profile from the request shape.
+func ProfileFromConfig(clientTools bool) Profile {
 	if clientTools {
 		return ProfileClientTools
-	}
-	if agentProfile == "agent" {
-		return ProfileAgentic
-	}
-	if agentProfile == "plan" {
-		return ProfilePlan
 	}
 	return ProfileAsk
 }

@@ -275,6 +275,20 @@ func TestLooksLikePendingToolCallsJSON(t *testing.T) {
 	if !LooksLikePendingToolCallsJSON(`{"tool_calls":[{"id":"x","type":"function","function":{"name":"bash","arguments":"{}"}}]}`) {
 		t.Fatal("complete tool_calls JSON should be pending")
 	}
+	if !LooksLikePendingToolCallsJSON("先说明一句\n{\"tool_calls\":[") {
+		t.Fatal("embedded tool_calls should be pending")
+	}
+}
+
+func TestSplitPlainPrefixAndToolJSON(t *testing.T) {
+	plain, jsonPart, hasJSON := SplitPlainPrefixAndToolJSON("好的，我来查\n{\"tool_calls\":[{\"id\":\"c1\"}")
+	if !hasJSON || plain != "好的，我来查" || !strings.HasPrefix(jsonPart, "{\"tool_calls\"") {
+		t.Fatalf("unexpected split: plain=%q json=%q has=%v", plain, jsonPart, hasJSON)
+	}
+	plain2, _, has2 := SplitPlainPrefixAndToolJSON("纯文本回答")
+	if has2 || plain2 != "纯文本回答" {
+		t.Fatalf("plain-only split failed: plain=%q has=%v", plain2, has2)
+	}
 }
 
 func TestEnsureShellUTF8OutputWindows(t *testing.T) {

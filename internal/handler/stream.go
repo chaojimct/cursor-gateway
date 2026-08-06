@@ -113,11 +113,10 @@ func ProcessEventStream(result *cursor.RunResult, cfg StreamConfig, sink StreamS
 				}
 				continue
 			}
-			if cfg.CursorCfg != nil && cfg.CursorCfg.IsModelProfile() {
-				sink.OnToolBlocked(ev.ToolCall.ID)
-				streamErr = cursor.ErrModelOnlyToolUse
-				break
-			}
+			// Gateway never executes native cursor tools — client must use tools field.
+			sink.OnToolBlocked(ev.ToolCall.ID)
+			streamErr = cursor.ErrGatewayNativeTool
+			break
 
 		case ir.EventToolCallUpdate:
 			// trace only for v2
@@ -126,9 +125,9 @@ func ProcessEventStream(result *cursor.RunResult, cfg StreamConfig, sink StreamS
 			}
 
 		case ir.EventPlan:
-			if cfg.CursorCfg == nil || cfg.CursorCfg.AgentProfile != "model" {
-				fullText += ev.Text
-				_ = sink.OnContentDelta(ev.Text)
+			// Suppress agent plan dumps — clients expect plain completion text.
+			if cfg.Store != nil && ev.Text != "" {
+				cfg.Store.AddPhase(cfg.TraceID, "plan_suppressed", ev.Text)
 			}
 
 		case ir.EventModeUpdate:

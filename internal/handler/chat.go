@@ -48,15 +48,14 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model := resolved.DisplayID
-	conv := resolveConversationID(r, &req)
+	conv := resolveConversationID(r, &req, model)
 	fullPrompt, incPrompt, msgCount := BuildTurnPrompt(h.Runner, conv.ID, resolved.AgentID, req.Messages, req.Tools)
 	fullPrompt = cursor.WrapClientToolsPrompt(cfg, fullPrompt)
 	fullPrompt = cursor.WrapModelAPIPrompt(cfg, fullPrompt, clientTools)
 	if incPrompt != "" {
 		incPrompt = cursor.WrapClientToolsPrompt(cfg, incPrompt)
-		if !clientTools {
-			incPrompt = cursor.WrapModelAPIPrompt(cfg, incPrompt, false)
-		}
+		// Incremental turns reuse the ACP session — skip remote-API preamble to avoid
+		// re-injecting the system contract and confusing follow-up turns.
 	}
 	prompt := fullPrompt
 	turnPrompt := fullPrompt
@@ -65,8 +64,14 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	turnMessages := req.Messages
 	if incPrompt != "" && conv.ID != "" {
-		if e, ok := h.Runner.SessionEntry(conv.ID, resolved.AgentID); ok && e.MessageCount > 0 && e.MessageCount < len(req.Messages) {
-			turnMessages = req.Messages[e.MessageCount:]
+		if e, ok := h.Runner.SessionEntry(conv.ID, resolved.AgentID); ok {
+			synced := syncedMessageIndex(e.Fingerprints, req.Messages)
+			if synced == 0 && e.MessageCount > 0 && e.MessageCount < len(req.Messages) {
+				synced = e.MessageCount
+			}
+			if synced > 0 && synced < len(req.Messages) {
+				turnMessages = req.Messages[synced:]
+			}
 		}
 	}
 	afterToolResult := translator.MessagesEndWithToolResult(turnMessages)
@@ -87,23 +92,16 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
-	var sessionID string
-	var cursorMessages []cursor.Message
-	if h.Sessions != nil && !clientTools {
-		cursorMessages = messagesToCursor(req.Messages)
-		sessionID = h.Sessions.GetOrCreate(cursorMessages)
-	}
-
-	opts := h.runOpts(resolved, traceID, cursorMessages, sessionID, clientTools, conv.ID, incPrompt, msgCount)
+	opts := h.runOpts(resolved, traceID, nil, "", clientTools, conv.ID, incPrompt, msgCount)
 
 	if req.Stream {
-		h.handleStream(w, r, prompt, opts, model, clientTools, req.Tools, turnPrompt, afterToolResult)
+		h.handleStream(w, r, prompt, opts, model, clientTools, req.Tools, turnPrompt, afterToolResult, conv, req.Messages, resolved.AgentID)
 	} else {
-		h.handleSync(w, r, prompt, opts, model, traceID, clientTools, req.Tools)
+		h.handleSync(w, r, prompt, opts, model, traceID, clientTools, req.Tools, conv, req.Messages, resolved.AgentID)
 	}
 }
 
-func (h *ChatHandler) handleStream(w http.ResponseWriter, r *http.Request, prompt string, opts cursor.RunOpts, model string, clientTools bool, tools []translator.OpenAITool, turnPrompt string, afterToolResult bool) {
+func (h *ChatHandler) handleStream(w http.ResponseWriter, r *http.Request, prompt string, opts cursor.RunOpts, model string, clientTools bool, tools []translator.OpenAITool, turnPrompt string, afterToolResult bool, conv ConversationResolve, reqMessages []translator.OpenAIChatMessage, agentID string) {
 	stats := h.Runner.Stats()
 	w.Header().Set("X-Concurrency-Active", fmt.Sprintf("%d", stats.Active))
 	w.Header().Set("X-Concurrency-Queued", fmt.Sprintf("%d", stats.Queued))
@@ -136,7 +134,6 @@ func (h *ChatHandler) handleStream(w http.ResponseWriter, r *http.Request, promp
 		clientTools:      clientTools,
 		clientToolsState: ctState,
 	}
-	// 流式路径不在结束时再跑第二轮 agent（会卡住 OpenCode 数十秒）；重试仅走非流式 handleSync。
 
 	start := time.Now()
 	h.Logger.Info("chat stream start", "trace", opts.TraceID, "model", model, "client_tools", clientTools)
@@ -182,14 +179,12 @@ func (h *ChatHandler) handleStream(w http.ResponseWriter, r *http.Request, promp
 		h.Store.CompleteTrace(opts.TraceID, usageData, time.Since(start).Milliseconds(), fullText)
 	}
 
-	if h.Sessions != nil && opts.CursorMessages != nil {
-		h.Sessions.UpdateAfterResponse(opts.CursorMessages, fullText)
-	}
+	h.commitConversation(conv, agentID, reqMessages, sink.acpSessionID, fullText)
 }
 
-func (h *ChatHandler) handleSync(w http.ResponseWriter, r *http.Request, prompt string, opts cursor.RunOpts, model, traceID string, clientTools bool, tools []translator.OpenAITool) {
+func (h *ChatHandler) handleSync(w http.ResponseWriter, r *http.Request, prompt string, opts cursor.RunOpts, model, traceID string, clientTools bool, tools []translator.OpenAITool, conv ConversationResolve, reqMessages []translator.OpenAIChatMessage, agentID string) {
 	start := time.Now()
-	text, usage, err := h.runClientToolsAware(r.Context(), prompt, opts, clientTools, tools)
+	text, usage, err, sessionID := h.runTurnWithSession(r.Context(), prompt, opts, clientTools, tools)
 	if err != nil {
 		h.Logger.Error("failed to run cursor-agent sync", "error", err)
 		if h.Store != nil {
@@ -217,6 +212,7 @@ func (h *ChatHandler) handleSync(w http.ResponseWriter, r *http.Request, prompt 
 				}
 				h.Store.CompleteTrace(traceID, usageData, time.Since(start).Milliseconds(), text)
 			}
+			h.commitConversation(conv, agentID, reqMessages, sessionID, text)
 			resp := translator.BuildSyncResponseWithToolCalls(calls, model, usage)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(resp)
@@ -235,9 +231,7 @@ func (h *ChatHandler) handleSync(w http.ResponseWriter, r *http.Request, prompt 
 		h.Store.CompleteTrace(traceID, usageData, time.Since(start).Milliseconds(), text)
 	}
 
-	if h.Sessions != nil && opts.CursorMessages != nil {
-		h.Sessions.UpdateAfterResponse(opts.CursorMessages, text)
-	}
+	h.commitConversation(conv, agentID, reqMessages, sessionID, text)
 
 	resp := translator.BuildSyncResponse(text, model, usage)
 	w.Header().Set("Content-Type", "application/json")
@@ -245,21 +239,7 @@ func (h *ChatHandler) handleSync(w http.ResponseWriter, r *http.Request, prompt 
 }
 
 func (h *ChatHandler) runClientToolsAware(ctx context.Context, prompt string, opts cursor.RunOpts, clientTools bool, tools []translator.OpenAITool) (string, *cursor.Usage, error) {
-	text, usage, err := h.Runner.RunSync(ctx, prompt, opts)
-	if !clientTools {
-		return text, usage, err
-	}
-	if calls := translator.ParseClientToolCalls(text); len(calls) > 0 {
-		return text, usage, err
-	}
-	if strings.TrimSpace(text) != "" && strings.HasPrefix(strings.TrimSpace(text), "{") {
-		if calls := translator.ParseClientToolCalls(text); len(calls) > 0 {
-			return text, usage, err
-		}
-	}
-	if err == nil && strings.TrimSpace(text) != "" && !translator.LooksLikeIncompleteClientTool(text) {
-		return text, usage, err
-	}
+	text, usage, err, _ := h.runTurnWithSession(ctx, prompt, opts, clientTools, tools)
 	return text, usage, err
 }
 
@@ -275,27 +255,32 @@ type openAIChatSink struct {
 	toolCalls         []translator.OpenAIToolCall
 	suppressedShell   string
 	retryRun          func() (string, *cursor.Usage, error)
+	acpSessionID      string
 }
 
-func (s *openAIChatSink) OnInit(string) {}
+func (s *openAIChatSink) OnInit(sessionID string) { s.acpSessionID = sessionID }
 func (s *openAIChatSink) OnContentDelta(text string) error {
-	if s.clientTools {
-		s.contentBuf.WriteString(text)
-		if s.afterToolResult() {
-			s.streamed = true
-			return s.writer.WriteDelta(text)
-		}
-		buf := s.contentBuf.String()
-		if s.contentHold || translator.LooksLikePendingToolCallsJSON(buf) {
-			s.contentHold = true
-			if len(translator.ParseClientToolCalls(buf)) > 0 {
-				return nil
-			}
-			return nil
-		}
-		s.streamed = true
+	if !s.clientTools {
 		return s.writer.WriteDelta(text)
 	}
+	s.contentBuf.WriteString(text)
+	buf := s.contentBuf.String()
+	// Hold whenever the cumulative buffer looks like (or embeds) tool_calls JSON —
+	// including after tool-result continuations for multi-step agents.
+	if s.contentHold || translator.LooksLikePendingToolCallsJSON(buf) {
+		s.contentHold = true
+		// First time we enter hold: flush any already-buffered plain prefix once.
+		if !s.streamed {
+			if plain, _, hasJSON := translator.SplitPlainPrefixAndToolJSON(buf); hasJSON {
+				if p := strings.TrimSpace(plain); p != "" {
+					s.streamed = true
+					return s.writer.WriteDelta(plain)
+				}
+			}
+		}
+		return nil
+	}
+	s.streamed = true
 	return s.writer.WriteDelta(text)
 }
 
